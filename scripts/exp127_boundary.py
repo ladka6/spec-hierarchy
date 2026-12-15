@@ -95,6 +95,7 @@ def run(args):
     if not groups:
         raise ValueError('No valid anchors')
     rows = []
+    audit = dict(checked=0, mismatches=0, excluded=0)
     with torch.inference_mode():
         for i,starts in groups.items():
             d = data[i]
@@ -103,6 +104,19 @@ def run(args):
             prompt = hashlib.sha256(str(ids[:int(d['n_prompt'])]).encode()).hexdigest()
             hs = target(x[None],output_hidden_states=True,use_cache=False,logits_to_keep=1).hidden_states
             feats = extract_context_feature(hs,list(draft.target_layer_ids))
+            # logits[t] predicts ids[t+1]. Check every token that either block could score.
+            if args.cache:
+                lo = min(starts)
+                end = max(starts) + 2*(b-1)
+                greedy = []
+                for j in range(lo,end,64):
+                    greedy.extend(target.lm_head(hs[-1][0,j:min(j+64,end)]).argmax(-1).tolist())
+                bad = [u != v for u,v in zip(greedy,ids[lo+1:end+1],strict=True)]
+                audit['checked'] += len(bad)
+                audit['mismatches'] += sum(bad)
+                valid = [s for s in starts if not any(bad[s-lo:s-lo+2*(b-1)])]
+                audit['excluded'] += len(starts)-len(valid)
+                starts = valid
             del hs
             def predict(a,end):
                 with torch.autocast('cuda',dtype=torch.bfloat16):
@@ -112,7 +126,10 @@ def run(args):
                 rows.append(dict(prompt=prompt,seq=i,s=s,**score(s,ids[s+1:],predict)))
             del feats
             print("Sequences processed", len({r["seq"] for r in rows}), "/", len(groups), flush=True)
-    Path(args.out).write_text(json.dumps(dict(config=vars(args),rows=rows),indent=2))
+    print('Greedy cache audit:', audit if args.cache else 'not requested')
+    if not rows:
+        raise ValueError('No valid windows after Qwen3-8B greedy audit. Check cache source.')
+    Path(args.out).write_text(json.dumps(dict(config=vars(args),audit=audit,rows=rows),indent=2))
     summary(rows)
 
 if __name__ == '__main__':
