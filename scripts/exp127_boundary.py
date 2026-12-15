@@ -72,8 +72,16 @@ def run(args):
     from exp27_refresh import blocks_logits
     from exp111_tap_importance import val_split
     from hspec.models import load_draft, load_target
-    data = val_split(args.data,48,1024,0)
-    if len(data)!=48:
+    if args.cache:
+        if args.draft != 'z-lab/Qwen3-8B-DFlash-b16':
+            raise ValueError('Cache split cannot establish lag checkpoint holdout')
+        from exp107_lift_diag import load_seqs
+        args.max_len = 1024
+        data = [dict(ids=x,n_prompt=n) for x,n in load_seqs(args)[:48]]
+        print('Exploratory cache sample, not the lag validation split:',len(data))
+    else:
+        data = val_split(args.data,48,1024,0)
+    if not args.cache and len(data)!=48:
         raise ValueError('Expected the original train_lag validation split')
     target = load_target('Qwen/Qwen3-8B', 'cuda')
     draft = load_draft(args.draft,'cuda')
@@ -110,14 +118,16 @@ def run(args):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--replay')
-    p.add_argument('--data')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--data')
+    source.add_argument('--cache')
     p.add_argument('--draft',default='z-lab/Qwen3-8B-DFlash-b16')
     p.add_argument('--anchors',type=int,default=2000)
     p.add_argument('--out',default='exp127.json')
     a = p.parse_args()
     if a.replay:
         replay(json.loads(Path(a.replay).read_text()))
-    elif a.data:
+    elif a.data or a.cache:
         run(a)
     else:
-        p.error('supply --data or --replay')
+        p.error('supply --data, --cache or --replay')
