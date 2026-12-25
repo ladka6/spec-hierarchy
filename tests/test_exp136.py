@@ -35,6 +35,7 @@ def check(model):
         assert torch.allclose(hc[:3], hs[:3], atol=1e-5), "cut acts below its first layer"
         assert not torch.allclose(hc[3], hs[3], atol=1e-4), "cut does nothing"
         # with the cut in every layer, position p must not notice a change of token p-1
+        cut.first = None
         ky, _ = read_prefix(model, y[:p], len(mid))
         cut.first = 0
         a, b = (run(model, k, p, mid, x[13:13])[0] for k in (kv, ky))
