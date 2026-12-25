@@ -10,8 +10,7 @@ token as its second choice (--draft). With --draft none, W is the target's own s
 Inputs at position p (everything before p is the clean text):
   true    embedding of T
   wrong   embedding of W
-  mix50   half T, half W
-  mix70   0.7 W + 0.3 T            (the drafter leans to the wrong token)
+  T.50 .. T.30   a mix with that share of T, the rest W (below 0.5 the drafter leans to the wrong token)
   blank   mean embedding of the vocabulary, rescaled to a normal norm
 Contexts:
   own       the site's own context: the target knows the answer is T
@@ -20,10 +19,13 @@ Contexts:
   cut       own context, but positions >= p cannot attend to p-1 in the upper half of the layers, where the decision
             is made. true / wrong are recomputed under the same cut. If settling comes from the decision at p-1, it
             must shrink here.
+  cutall    the same cut in every layer (also hides what token p-1 is; true / wrong are recomputed under it too)
 
 Score per layer l at position p, on the line between the two clean runs:
   s_l = <h_l(mix) - h_l(wrong), h_l(true) - h_l(wrong)> / |h_l(true) - h_l(wrong)|^2     0 = wrong path, 1 = true path
-It starts at 0.5 (mix50) and 0.3 (mix70) by construction.
+It starts at the share of T by construction. The smoke run (24 sites) looked like a winner-takes-all: 0.5 went up to the
+true path, 0.3 went down to the wrong one. So the main table is how often a mix ends on the true side, by share of T: if
+the context helps, the switch happens at a lower share in "own" than in "neutral".
 
 Second question: does an earlier decision settle more? Decision depth of a site = first layer from which T stays above W
 at p-1 (final norm + LM head on every layer). Sites are split into early / middle / late thirds. Sites also differ in how
@@ -78,8 +80,10 @@ PROMPTS = [
     "List five healthy breakfast ideas and explain briefly why each one is healthy.",
     "How do vaccines work? Explain in simple terms.",
 ]
-INPUTS = ("true", "wrong", "mix50", "mix70", "blank")
-MIXES = ("mix50", "mix70", "blank")
+SHARES = (0.5, 0.45, 0.4, 0.35, 0.3)
+MIXES = tuple(f"T.{int(100 * a)}" for a in SHARES) + ("blank",)
+INPUTS = ("true", "wrong") + MIXES
+CONTEXTS = ("own", "neutral", "cut", "cutall")
 
 
 def device_and_dtype(args):
@@ -106,39 +110,48 @@ def encode(tok, prompt):
 
 
 class CutAttention:
-    """While active: in layers >= first, rows >= p of the attention mask cannot see column p-1."""
+    """While first is set: in layers >= first, the rows of the running pass (positions >= p) cannot see column p-1."""
 
-    def __init__(self, model, first):
-        self.p = None
-        self.calls = 0
-        for layer in list(model.model.layers)[first:]:
-            layer.register_forward_pre_hook(self.hook, with_kwargs=True)
+    def __init__(self, model):
+        self.first, self.p, self.calls = None, None, 0
+        for i, layer in enumerate(model.model.layers):
+            layer.register_forward_pre_hook(self.hook(i), with_kwargs=True)
 
-    def hook(self, module, a, kw):
-        if self.p is None:
-            return None
-        m = kw.get("attention_mask")
-        assert m is not None and m.dim() == 4, "the model did not pass the 4D mask to its layers"
-        m = m.clone()
-        m[:, :, self.p:, self.p - 1] = torch.finfo(m.dtype).min
-        self.calls += 1
-        return a, {**kw, "attention_mask": m}
-
-
-def causal(n, B, dev, dt):
-    m = torch.full((n, n), torch.finfo(dt).min, dtype=dt, device=dev).triu(1)
-    return m[None, None].expand(B, 1, n, n)
+    def hook(self, i):
+        def f(module, a, kw):
+            if self.first is None or i < self.first:
+                return None
+            m = kw.get("attention_mask")
+            assert m is not None and m.dim() == 4, "the model did not pass the 4D mask to its layers"
+            m = m.clone()
+            m[..., self.p - 1] = torch.finfo(m.dtype).min
+            self.calls += 1
+            return a, {**kw, "attention_mask": m}
+        return f
 
 
-def run(model, prefix, mid, tail):
-    """prefix [p] ids, mid [B, H] embeddings at position p, tail ids. -> states [layers+1, B, 1+|tail|, H], logits"""
+def read_prefix(model, prefix, B):
+    """One pass over the clean text before p. -> KV cache repeated B times, states at p-1 of every layer"""
+    from transformers import DynamicCache
+
+    out = model.model(input_ids=prefix[None], past_key_values=DynamicCache(), use_cache=True, output_hidden_states=True)
+    kv = out.past_key_values
+    kv.batch_repeat_interleave(B)
+    return kv, torch.stack([h[0, -1] for h in out.hidden_states])
+
+
+def run(model, kv, p, mid, tail):
+    """mid [B, H] embeddings at position p, then tail ids, on the prefix cache kv (left as it was).
+    -> states [layers+1, B, 1+|tail|, H], logits"""
     emb = model.get_input_embeddings()
     B, dt, dev = mid.shape[0], emb.weight.dtype, emb.weight.device
-    e = torch.cat([emb(prefix)[None].expand(B, -1, -1), mid[:, None].to(dt), emb(tail)[None].expand(B, -1, -1)], 1)
-    n, p = e.shape[1], len(prefix)
-    out = model.model(inputs_embeds=e, attention_mask=causal(n, B, dev, dt), output_hidden_states=True, use_cache=False)
-    hs = torch.stack([h[:, p:].float() for h in out.hidden_states])
-    return hs, model.lm_head(out.last_hidden_state[:, p:]).float()
+    e = torch.cat([mid[:, None].to(dt), emb(tail)[None].expand(B, -1, -1)], 1)
+    q = e.shape[1]
+    m = torch.full((q, p + q), torch.finfo(dt).min, dtype=dt, device=dev).triu(p + 1)
+    out = model.model(inputs_embeds=e, attention_mask=m[None, None].expand(B, 1, q, p + q), past_key_values=kv,
+                      position_ids=torch.arange(p, p + q, device=dev)[None], output_hidden_states=True, use_cache=True)
+    kv.crop(-q)
+    return torch.stack([h.float() for h in out.hidden_states]), model.lm_head(out.last_hidden_state).float()
 
 
 def score(hs):
@@ -151,7 +164,7 @@ def score(hs):
 
 def inputs_at(emb, T, W, blank):
     t, w = emb[T].float(), emb[W].float()
-    return torch.stack([t, w, 0.5 * t + 0.5 * w, 0.3 * t + 0.7 * w, blank])
+    return torch.stack([t, w] + [a * t + (1 - a) * w for a in SHARES] + [blank])
 
 
 @torch.inference_mode()
@@ -235,7 +248,8 @@ def main():
     sites = sites[: args.sites]
     assert len({s["prompt"] for s in sites}) >= 2, "need sites from at least two prompts"
     L = target.config.num_hidden_layers
-    cut = CutAttention(target, L // 2)
+    cut = CutAttention(target)
+    B = len(INPUTS)
     emb = target.get_input_embeddings().weight
     blank = emb.float().mean(0)
     blank = blank * emb[: 20000].float().norm(dim=-1).median() / blank.norm()
@@ -243,35 +257,37 @@ def main():
     # check: the explicit mask gives the same prediction as the plain model
     s = sites[0]
     x = texts[s["prompt"]]
-    _, lg = run(target, x[: s["p"]], emb[s["T"]][None].float(), x[s["p"] + 1 : s["p"] + 1 + args.tail])
+    kv, _ = read_prefix(target, x[: s["p"]], 1)
+    _, lg = run(target, kv, s["p"], emb[s["T"]][None].float(), x[s["p"] + 1 : s["p"] + 1 + args.tail])
     ref = target(x[None, : s["p"] + 1 + args.tail], use_cache=False).logits[0, s["p"]:].float()
     same = (lg[0].argmax(-1) == ref.argmax(-1)).float().mean()
     print(f"[check] explicit mask against the plain model: same top-1 {float(same):.2f}, "
           f"max logit difference {float((lg[0] - ref).abs().max()):.3f}", flush=True)
 
     rng = random.Random(1)
-    S = {"own": [], "neutral": [], "cut": []}
+    S = {k: [] for k in CONTEXTS}
     recs = []
     for i, s in enumerate(sites):
         x, p = texts[s["prompt"]], s["p"]
         mid, tail = inputs_at(emb, s["T"], s["W"], blank), x[p + 1 : p + 1 + args.tail]
-        hs, lg = run(target, x[:p], mid, tail)
+        kv, h = read_prefix(target, x[:p], B)
+        hs, lg = run(target, kv, p, mid, tail)
         S["own"].append(score(hs))
         top = lg[:, 0].argmax(-1).tolist()
         # decision depth at p-1: T above W with the final norm + LM head, from this layer to the end
-        out = target.model(input_ids=x[None, :p], output_hidden_states=True, use_cache=False)
-        h = torch.stack([v[0, -1] for v in out.hidden_states])
-        h = torch.cat([target.model.norm(h[:-1]), h[-1:]])
-        ahead = ((target.lm_head(h)[:, s["T"]] - target.lm_head(h)[:, s["W"]]) > 0).tolist()
+        h = target.lm_head(torch.cat([target.model.norm(h[:-1]), h[-1:]]))
+        ahead = ((h[:, s["T"]] - h[:, s["W"]]) > 0).tolist()
         depth = L
         while depth > 0 and ahead[depth - 1]:
             depth -= 1
-        cut.p = p
-        hs, _ = run(target, x[:p], mid, tail)
-        cut.p = None
-        S["cut"].append(score(hs))
+        for name, first in (("cut", L // 2), ("cutall", 0)):
+            cut.first, cut.p = first, p
+            hs, _ = run(target, kv, p, mid, tail[:0])
+            cut.first = None
+            S[name].append(score(hs))
         o = rng.choice([q for q in sites if q["prompt"] != s["prompt"]])
-        hs, _ = run(target, texts[o["prompt"]][: o["p"]], mid, tail[:0])
+        kv, _ = read_prefix(target, texts[o["prompt"]][: o["p"]], B)
+        hs, _ = run(target, kv, o["p"], mid, tail[:0])
         S["neutral"].append(score(hs))
         recs.append({**s, "depth": depth / L, "top": top, "T_txt": tok.decode([s["T"]]), "W_txt": tok.decode([s["W"]])})
         if (i + 1) % 25 == 0:
@@ -279,22 +295,32 @@ def main():
     assert cut.calls > 0, "the attention cut never ran"
 
     g = [r["prompt"] for r in recs]
-    own, neu, ct = (torch.stack([v[:, : (1 if k == "neutral" else None)] for v in S[k]]) for k in ("own", "neutral", "cut"))
+    A = {k: torch.stack([v[:, :1] for v in S[k]])[:, :, 0] for k in CONTEXTS}       # [sites, layers+1, mixes] at p
+    carry = torch.stack([v[-1] for v in S["own"]])                                  # [sites, 1+tail, mixes] last layer
     print(f"\n== {args.target}, {len(recs)} sites from {len(set(g))} prompts; {stats}")
     print(f"target's probability of T: mean {sum(r['sure'] for r in recs) / len(recs):.2f}; decision depth (share of the "
           f"layers): mean {sum(r['depth'] for r in recs) / len(recs):.2f}")
-    print("\n1. Score at position p by layer (0 = wrong path, 1 = true path)")
-    print("layer | " + " | ".join(f"{m} own  neutral  cut" for m in MIXES))
+    print("\n1. Share of sites that end on the true side (last-layer score > 0.5), by share of T in the mix")
+    print("  context | " + "  ".join(f"{m:>22s}" for m in MIXES))
+    for k in CONTEXTS:
+        print(f"  {k:7s} | " + "  ".join(fmt(boot((A[k][:, -1, j] > 0.5).float().tolist(), g)) for j in range(len(MIXES))))
+    print("\n1b. Share of T at which a mix switches to the true side (half of the sites), linear between the tested shares")
+    for k in CONTEXTS:
+        f = [(A[k][:, -1, j] > 0.5).float().mean().item() for j in range(len(SHARES))]
+        sw = next((SHARES[j] - (f[j] - 0.5) / (f[j] - f[j + 1]) * (SHARES[j] - SHARES[j + 1])
+                   for j in range(len(SHARES) - 1) if f[j] >= 0.5 > f[j + 1]), None)
+        print(f"  {k:7s} " + (f"{sw:.3f}" if sw else "above 0.50" if f[0] < 0.5 else "below 0.30"))
+    print("\n1c. Median score at p by layer (0 = wrong path, 1 = true path)")
+    show = [0, 2, 4, 5]
+    print("layer | " + " | ".join(f"{MIXES[j]:>6s} " + "  ".join(f"{k:>7s}" for k in CONTEXTS) for j in show))
     for l in sorted({round(L * f / 8) for f in range(9)}):
-        print(f"{l:5d} | " + " | ".join(f"{own[:, l, 0, j].median():9.2f} {neu[:, l, 0, j].median():8.2f} "
-                                        f"{ct[:, l, 0, j].median():4.2f}" for j in range(3)))
-    print("(medians over sites)")
+        print(f"{l:5d} | " + " | ".join(" " * 7 + "  ".join(f"{A[k][:, l, j].median():7.2f}" for k in CONTEXTS) for j in show))
     clip = lambda v: v.clamp(-1, 2)                                 # noqa: E731  a few sites have tiny |true - wrong|
     print("\n2. Settling at the last layer: difference of scores, mean [95% interval over prompts]")
     for j, m in enumerate(MIXES):
-        a = clip(own[:, -1, 0, j])
-        print(f"  {m:6s} own - neutral {fmt(boot((a - clip(neu[:, -1, 0, j])).tolist(), g))}     "
-              f"own - cut {fmt(boot((a - clip(ct[:, -1, 0, j])).tolist(), g))}")
+        a = clip(A["own"][:, -1, j])
+        print(f"  {m:6s} " + "   ".join(f"own - {k} {fmt(boot((a - clip(A[k][:, -1, j])).tolist(), g))}"
+                                         for k in CONTEXTS[1:]))
     print("\n3. Next token after p, sites where the true and the wrong run disagree")
     dif = [r for r in recs if r["top"][0] != r["top"][1]]
     print(f"  {len(dif)} sites")
@@ -305,21 +331,21 @@ def main():
         print(f"  {m:6s} follows true {fmt(boot(tr, gd))}   follows wrong {fmt(boot(wr, gd))}")
     print("\n4. Does the state carry on? last-layer score at p, p+1, .. (true text after p, upper bound)")
     for j, m in enumerate(MIXES):
-        print(f"  {m:6s} " + "  ".join(f"{own[:, -1, q, j].median():.2f}" for q in range(own.shape[2])))
+        print(f"  {m:6s} " + "  ".join(f"{carry[:, q, j].median():.2f}" for q in range(carry.shape[1])))
     print("\n5. Does an earlier decision settle more? own - neutral at the last layer, by decision depth")
     od = sorted(range(len(recs)), key=lambda i: recs[i]["depth"])
     n3 = len(od) // 3
     for name, idx in (("early", od[:n3]), ("middle", od[n3 : 2 * n3]), ("late", od[2 * n3 :])):
         gi = [g[i] for i in idx]
-        d = clip(own[idx, -1, 0]) - clip(neu[idx, -1, 0])
+        d = clip(A["own"][idx, -1]) - clip(A["neutral"][idx, -1])
         print(f"  {name:6s} depth {sum(recs[i]['depth'] for i in idx) / len(idx):.2f}  target sure "
-              f"{sum(recs[i]['sure'] for i in idx) / len(idx):.2f}   mix50 {fmt(boot(d[:, 0].tolist(), gi))}   "
-              f"mix70 {fmt(boot(d[:, 1].tolist(), gi))}")
+              f"{sum(recs[i]['sure'] for i in idx) / len(idx):.2f}   T.50 {fmt(boot(d[:, 0].tolist(), gi))}   "
+              f"T.40 {fmt(boot(d[:, 2].tolist(), gi))}")
     name = args.out or "exp136_" + args.target.split("/")[-1] + ("_smoke" if args.smoke else "")
     path = Path("results") / f"{name}.json"
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps({"args": vars(args), "stats": stats, "sites": recs,
-                                "own": own.tolist(), "neutral": neu.tolist(), "cut": ct.tolist()}))
+                                "carry": carry.tolist(), **{k: v.tolist() for k, v in A.items()}}))
     print(f"\nsaved {path}   [done] {time.time() - t0:.0f}s")
 
 
