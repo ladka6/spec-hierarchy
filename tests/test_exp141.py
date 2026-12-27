@@ -22,12 +22,6 @@ class Tok:
         return " ".join(map(str, [int(i) for i in ids]))
 
 
-def cache_of(t, x):
-    kv = e.DynamicCache()
-    t(x[None], past_key_values=kv, use_cache=True)
-    return [(l.keys, l.values) for l in kv.layers]
-
-
 @torch.inference_mode()
 def test():
     torch.manual_seed(0)
@@ -48,10 +42,11 @@ def test():
     # sites and scores
     e.encode = lambda tok, p: torch.tensor([p])
     args = SimpleNamespace(max_new=120, stride=1, pairs=30, near=64)
-    texts, caches, wrong, right, _ = e.collect(t, d, Tok(), [[1, 2, 3], [4, 5, 6, 7], [8, 9]], args, "cpu")
+    texts, wrong, right, _ = e.collect(t, d, Tok(), [[1, 2, 3], [4, 5, 6, 7], [8, 9]], args, "cpu")
     assert wrong
-    S = wrong[:20] + right[:20]
-    r = e.read(t, S, texts, caches, 64, "cpu")
+    S = wrong[::7] + right[::7]
+    assert len({s["prompt"] for s in S}) > 1
+    r = e.read(t, S, texts, 64, "cpu")
     for i, s in enumerate(S):
         z = texts[s["prompt"]]
         lp = t(z[None, :s["p"]], use_cache=False).logits[0, -1].log_softmax(-1)
@@ -62,12 +57,12 @@ def test():
     site = [{"prompt": 0, "p": 100, "gap": 7, "T": 5, "D": 6}]
     y = x.clone()
     y[e.KEEP:36] = torch.randint(0, 22, (33,))
-    a, b = (e.read(t, site, [v], [cache_of(t, v)], 64, "cpu")[0, :, 0] for v in (x, y))
+    a, b = (e.read(t, site, [v], 64, "cpu")[0, :, 0] for v in (x, y))
     moved = dict(zip(e.CONDS, ((a - b).abs() > 1e-5).tolist()))
     assert not moved.pop("near") and not moved.pop("gap all") and all(moved.values()), moved
     y = x.clone()
     y[e.KEEP:93] = torch.randint(0, 22, (90,))
-    b = e.read(t, site, [y], [cache_of(t, y)], 64, "cpu")[0, :, 0]
+    b = e.read(t, site, [y], 64, "cpu")[0, :, 0]
     moved = dict(zip(e.CONDS, ((a - b).abs() > 1e-5).tolist()))
     assert not moved.pop("gap all") and all(moved.values()), moved
     assert len({round(float(v), 6) for v in a}) == len(e.CONDS)

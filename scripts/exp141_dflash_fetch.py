@@ -34,10 +34,15 @@ from transformers import DynamicCache
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from exp136_settle import PROMPTS, boot, device_and_dtype, encode, fmt, load  # noqa: E402
+from exp136_settle import PROMPTS, boot, device_and_dtype, encode, fmt  # noqa: E402
 
 KEEP = 3
 CONDS = ["none", "last", "gap", "gap low", "gap high", "near", "gap all"]
+
+
+def free(dev):
+    if dev == "mps":
+        torch.mps.empty_cache()
 
 
 class Blind:
@@ -102,18 +107,17 @@ def match(wrong, right, n, tol=0.03):
 def collect(target, draft, tok, prompts, args, dev):
     from third_party.ddtree_official.model.utils import extract_context_feature
 
-    texts, caches, wrong, right, taus = [], [], {}, {}, []
+    texts, wrong, right, taus = [], {}, {}, []
     for pi, prompt in enumerate(prompts):
         ids = encode(tok, prompt).to(dev)
         n0 = ids.shape[1]
         x = target.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=args.max_new, do_sample=False,
                             temperature=None, top_p=None, top_k=None, pad_token_id=tok.eos_token_id or 0)[0]
-        kv = DynamicCache()
-        out = target(x[None], past_key_values=kv, use_cache=True, output_hidden_states=True)
+        out = target(x[None], use_cache=False, output_hidden_states=True)
         feats = extract_context_feature(out.hidden_states, draft.target_layer_ids)
         best = out.logits[0].argmax(-1).tolist()
         texts.append(x)
-        caches.append([(l.keys, l.values) for l in kv.layers])
+        del out
         for s in range(n0, len(x) - 2, args.stride):
             lp = draft_block(draft, target, feats, x, s)
             top = lp.topk(2, -1)
@@ -129,21 +133,30 @@ def collect(target, draft, tok, prompts, args, dev):
                     break
                 n += 1
             taus.append(n + 1)
+        free(dev)
         print(f"[text] {pi + 1}/{len(prompts)}: {len(x) - n0} tokens, {len(wrong)} failures, tokens per block "
               f"{sum(taus) / len(taus):.2f}", flush=True)
-    return texts, caches, list(wrong.values()), list(right.values()), sum(taus) / len(taus)
+    return texts, list(wrong.values()), list(right.values()), sum(taus) / len(taus)
 
 
 @torch.inference_mode()
-def read(target, S, texts, caches, near, dev):
+def read(target, S, texts, near, dev):
     """[sites, conditions, 3]: log P(T), log P(D), T is first. Only the last `near` rows are run again."""
     blind, L, dt = Blind(target), target.config.num_hidden_layers, target.get_input_embeddings().weight.dtype
     C = len(CONDS)
     out = torch.zeros(len(S), C, 3)
-    for i, s in enumerate(S):
+    old, now = None, -1
+    for n, i in enumerate(sorted(range(len(S)), key=lambda i: S[i]["prompt"])):       # one text's cache at a time
+        s = S[i]
         p, q = s["p"], s["p"] - near
+        if s["prompt"] != now:
+            old = None
+            free(dev)
+            old, now = DynamicCache(), s["prompt"]
+            target.model(input_ids=texts[now][None], past_key_values=old, use_cache=True)
+            old = [(l.keys, l.values) for l in old.layers]
         kv = DynamicCache()
-        for l, (k, v) in enumerate(caches[s["prompt"]]):
+        for l, (k, v) in enumerate(old):
             kv.update(k[:, :, :q].expand(C, -1, -1, -1), v[:, :, :q].expand(C, -1, -1, -1), l)
         low, high = masks(p, s["gap"], near, dt, dev)
         blind.masks = [low if l < L // 2 else high for l in range(L)]
@@ -152,8 +165,8 @@ def read(target, S, texts, caches, near, dev):
         blind.masks = None
         lp = target.lm_head(h.last_hidden_state[:, -1]).float().cpu().log_softmax(-1)
         out[i] = torch.stack([lp[:, s["T"]], lp[:, s["D"]], (lp.argmax(-1) == s["T"]).float()], -1)
-        if (i + 1) % 100 == 0:
-            print(f"[read] {i + 1}/{len(S)}", flush=True)
+        if (n + 1) % 50 == 0:
+            print(f"[read] {n + 1}/{len(S)}", flush=True)
     return out
 
 
@@ -189,13 +202,13 @@ def report(S, r):
 
 
 def run(target, draft, tok, prompts, args, dev):
-    texts, caches, wrong, right, tau = collect(target, draft, tok, prompts, args, dev)
+    texts, wrong, right, tau = collect(target, draft, tok, prompts, args, dev)
     S = match(wrong, right, args.pairs)
     for s in S:
         s["ctx"] = tok.decode(texts[s["prompt"]][max(0, s["p"] - 40):s["p"]])
         s["T_txt"], s["D_txt"] = tok.decode([s["T"]]), tok.decode([s["D"]])
     print(f"[sites] {len(S) // 2} failures and as many accepted tokens, {tau:.2f} tokens per block", flush=True)
-    return S, texts, caches, read(target, S, texts, caches, args.near, dev), tau
+    return S, texts, read(target, S, texts, args.near, dev), tau
 
 
 def main():
@@ -213,15 +226,19 @@ def main():
     args = ap.parse_args()
     if args.smoke:
         args.prompts, args.max_new, args.pairs = 3, 120, 20
-    from transformers import AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from third_party.ddtree_official.model.dflash import DFlashDraftModel
 
     dev, dt = device_and_dtype(args)
     tok = AutoTokenizer.from_pretrained(args.target)
-    target = load(args.target, dev, dt)
-    draft = DFlashDraftModel.from_pretrained(args.draft, dtype=dt, attn_implementation="sdpa").to(dev).eval()
-    S, _, _, r, tau = run(target, draft, tok, PROMPTS[: args.prompts], args, dev)
+    # device_map puts the weights straight on the device: no second copy in memory while loading
+    target = AutoModelForCausalLM.from_pretrained(args.target, dtype=dt, attn_implementation="sdpa", device_map=dev).eval()
+    draft = DFlashDraftModel.from_pretrained(args.draft, dtype=dt, attn_implementation="sdpa", device_map=dev).eval()
+    if dev == "mps":
+        print(f"[memory] {torch.mps.current_allocated_memory() / 1e9:.1f} GB of weights, recommended limit "
+              f"{torch.mps.recommended_max_memory() / 1e9:.1f} GB", flush=True)
+    S, _, r, tau = run(target, draft, tok, PROMPTS[: args.prompts], args, dev)
     report(S, r)
     path = Path("results") / f"exp141_{args.target.split('/')[-1]}{'_smoke' if args.smoke else ''}.json"
     path.parent.mkdir(exist_ok=True)
